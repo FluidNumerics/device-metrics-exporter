@@ -203,15 +203,17 @@ func (ga *GPUAgentClient) Init() error {
 	ga.Lock()
 	defer ga.Unlock()
 	ga.initializeContext()
+
+	// Initialize scheduler first - it is file-based and independent of gRPC.
+	// This ensures Slurm job data is available even when the GPU agent gRPC
+	// service is temporarily unavailable (e.g. during reconnect cycles).
+	if err := ga.initalizeScheduler(); err != nil {
+		logger.Log.Printf("gpu client scheduler init failure err :%v", err)
+	}
+
 	err := ga.initclients()
 	if err != nil {
 		logger.Log.Printf("gpu client init failure err :%v", err)
-		return err
-	}
-
-	err = ga.initalizeScheduler()
-	if err != nil {
-		logger.Log.Printf("gpu client scheduler init failure err :%v", err)
 		return err
 	}
 
@@ -272,8 +274,28 @@ func (ga *GPUAgentClient) initializeContext() {
 }
 
 func (ga *GPUAgentClient) reconnect() error {
+	// Preserve Slurm scheduler across reconnects since it is file-based
+	// and independent of the gRPC connection to the GPU agent service.
+	ga.Lock()
+	savedSlurm := ga.slurmScheduler
+	ga.slurmScheduler = nil // prevent Close() from closing it
+	ga.Unlock()
+
 	ga.Close()
-	return ga.Init()
+	err := ga.Init()
+
+	// If Init() did not create a new Slurm scheduler (e.g. because
+	// initalizeScheduler failed), restore the saved one so that
+	// accumulated workload data is not lost.
+	ga.Lock()
+	if ga.slurmScheduler == nil && savedSlurm != nil {
+		ga.slurmScheduler = savedSlurm
+	} else if savedSlurm != nil {
+		// Init() created a new scheduler, close the old one
+		savedSlurm.Close()
+	}
+	ga.Unlock()
+	return err
 }
 
 func (ga *GPUAgentClient) isActive() bool {
